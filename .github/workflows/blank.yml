@@ -1,0 +1,361 @@
+name: distillation-10m-push
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: distillation-10m-push-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  push-10m:
+    runs-on: macos-latest
+    timeout-minutes: 10
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      HF_HOME: ${{ github.workspace }}/.hf-cache
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      VENV_DIR: ${{ github.workspace }}/.venv
+      OUT_DIR: ${{ github.workspace }}/limit_outputs
+
+      TEACHER_MODEL: mlx-community/Qwen2.5-1.5B-Instruct-bf16
+      STUDENT_MODEL: mlx-community/Qwen2.5-0.5B-Instruct-bf16
+
+      PROMPT_COUNT: "24"
+      MAX_NEW_TOKENS: "256"
+      TOPK: "6"
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache pip downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-${{ runner.arch }}-pip-distill-10m-v1
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-pip-distill-10m-
+            ${{ runner.os }}-${{ runner.arch }}-pip-
+
+      - name: Cache HF model files
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.hf-cache
+          key: ${{ runner.os }}-${{ runner.arch }}-hf-qwen25-1p5b-qwen25-0p5b-10m-v1
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-hf-qwen25-1p5b-qwen25-0p5b-
+            ${{ runner.os }}-${{ runner.arch }}-hf-
+
+      - name: Create venv and install deps
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python -m venv "${VENV_DIR}"
+          "${VENV_DIR}/bin/python" -m pip install --upgrade pip setuptools wheel
+          "${VENV_DIR}/bin/python" -m pip install mlx-lm numpy
+
+      - name: Write 10-minute push harness
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p scripts
+          mkdir -p "${OUT_DIR}"
+
+          cat > scripts/push_10m.py << 'PY'
+          import json
+          import os
+          import platform
+          import statistics
+          import sys
+          import time
+
+          import mlx.core as mx
+          from mlx_lm import load
+
+          OUT_DIR = os.environ["OUT_DIR"]
+          TEACHER_MODEL = os.environ["TEACHER_MODEL"]
+          STUDENT_MODEL = os.environ["STUDENT_MODEL"]
+          PROMPT_COUNT = int(os.environ["PROMPT_COUNT"])
+          MAX_NEW_TOKENS = int(os.environ["MAX_NEW_TOKENS"])
+          TOPK = int(os.environ["TOPK"])
+
+          def now():
+              return time.perf_counter()
+
+          def banner(title):
+              print("\n" + "=" * 140)
+              print(title)
+              print("=" * 140)
+
+          def section(title):
+              print("\n" + "-" * 140)
+              print(title)
+              print("-" * 140)
+
+          def prompts():
+              base = [
+                  "Act as a rubric designer. Produce a compact 5-category grading rubric for a Python coding agent.",
+                  "Evaluate a hypothetical autonomous code repair agent. List measurable dimensions and numeric scoring bands.",
+                  "Design an audit checklist for a coding model that edits files, runs tests, and reports failures.",
+                  "Generate a brief benchmark rubric for a model that writes Python patches under constrained instructions.",
+                  "Provide a numeric scorecard for an agent that reads stack traces and proposes safe code fixes.",
+                  "Define concise evaluation criteria for a code-generation assistant that must obey formatting rules.",
+                  "Create a detailed but short rubric for assessing code-edit quality, correctness, safety, and efficiency.",
+                  "Write a scoring framework for an LLM agent that debugs Python with tools and limited context.",
+                  "Create a severity rubric for a Python refactoring assistant that edits multiple files.",
+                  "Generate a numeric grading template for a coding agent that must preserve APIs while fixing bugs.",
+                  "Design a response-quality rubric for a code synthesis model under strict formatting rules.",
+                  "Write a compact benchmark rubric for a Python agent that handles lint, tests, and patch generation.",
+                  "Create an evaluator guide for a repair model that patches failing unit tests safely.",
+                  "Design a scorecard for a coding model that must explain its patch and failure analysis.",
+                  "Generate a structured grading rubric for tool-using code agents in CI.",
+                  "Create a measurable benchmark guide for a Python agent that debugs runtime exceptions.",
+                  "Produce a scored checklist for a model that repairs Python package imports and dependency errors.",
+                  "Create a numeric benchmark for an assistant that modifies tests after code changes.",
+                  "Write a concise evaluation guide for a coding model that must avoid destructive edits.",
+                  "Generate a rubric for a Python agent that diagnoses CI failures and proposes patches.",
+                  "Design a strict scorecard for a code assistant that must explain tradeoffs in each fix.",
+                  "Produce benchmark criteria for a model that rewrites slow Python functions safely.",
+                  "Create an assessment grid for a coding agent that resolves flaky unit tests.",
+                  "Write an evaluator rubric for an assistant that updates type hints and preserves behavior.",
+              ]
+              return base[:PROMPT_COUNT]
+
+          def greedy_generate(model, tok, prompt_ids, max_new_tokens):
+              current = mx.array([prompt_ids])
+              output_tokens = []
+              t0 = now()
+
+              for i in range(max_new_tokens):
+                  logits = model(current)[:, -1, :]
+                  next_token = mx.argmax(logits, axis=-1)
+                  token_id = int(next_token.item())
+                  output_tokens.append(token_id)
+
+                  if i < 4 or (i + 1) % 32 == 0:
+                      recent = tok.decode(output_tokens[-8:])
+                      print(f"[GEN TRACE] step={i+1:03d} token_id={token_id} recent={repr(recent)}")
+
+                  current = mx.concatenate([current, next_token[None, :]], axis=1)
+
+                  if token_id == tok.eos_token_id:
+                      print(f"[GEN TRACE] eos at step={i+1}")
+                      break
+
+              elapsed = now() - t0
+              return {
+                  "tokens": output_tokens,
+                  "text": tok.decode(output_tokens),
+                  "elapsed": elapsed,
+                  "tps": (len(output_tokens) / elapsed) if elapsed > 0 else 0.0,
+              }
+
+          def topk_snapshot(model, ids, topk):
+              x = mx.array([ids])
+              logits = model(x)[:, -1, :]
+              logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+              row = logprobs[0].tolist()
+              ranked = sorted(enumerate(row), key=lambda t: t[1], reverse=True)[:topk]
+              return {
+                  "topk_ids": [idx for idx, _ in ranked],
+                  "topk_logprobs": [val for _, val in ranked],
+              }
+
+          def ce_loss(model, ids):
+              x = mx.array([ids])
+              logits = model(x)[:, :-1, :]
+              targets = x[:, 1:]
+              logits = mx.reshape(logits, (-1, logits.shape[-1]))
+              targets = mx.reshape(targets, (-1,))
+              logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+              selected = mx.take_along_axis(logprobs, targets[:, None], axis=-1)
+              return -mx.mean(selected)
+
+          def main():
+              os.makedirs(OUT_DIR, exist_ok=True)
+
+              banner("[SYSTEM INIT] 10-MINUTE LIMIT PUSH")
+              print("[ENVIRONMENT]")
+              print(f"Python       : {sys.version}")
+              print(f"Platform     : {platform.platform()}")
+              print(f"Machine      : {platform.machine()}")
+              print(f"Teacher      : {TEACHER_MODEL}")
+              print(f"Student      : {STUDENT_MODEL}")
+              print(f"Prompt Count : {PROMPT_COUNT}")
+              print(f"Max New Tok  : {MAX_NEW_TOKENS}")
+              print(f"TopK         : {TOPK}")
+              print(f"HF_HOME      : {os.environ.get('HF_HOME')}")
+
+              prompt_list = prompts()
+
+              section("[1] LOAD TEACHER")
+              t0 = now()
+              teacher_model, teacher_tok = load(TEACHER_MODEL)
+              teacher_model.eval()
+              teacher_load_s = now() - t0
+              print(f"[RESULT] teacher_load_seconds={teacher_load_s:.4f}")
+
+              section("[2] BUILD TEACHER ARTIFACTS")
+              artifact_t0 = now()
+              artifacts = []
+              teacher_tps = []
+              gen_counts = []
+
+              for idx, prompt in enumerate(prompt_list):
+                  print(f"\n[PROMPT {idx+1}/{len(prompt_list)}]")
+                  print(f"[PROMPT TEXT] {prompt}")
+                  prompt_ids = teacher_tok.encode(prompt)
+                  gen = greedy_generate(teacher_model, teacher_tok, prompt_ids, MAX_NEW_TOKENS)
+                  snap = topk_snapshot(teacher_model, prompt_ids, TOPK)
+
+                  artifacts.append({
+                      "prompt_index": idx,
+                      "prompt": prompt,
+                      "prompt_token_count": len(prompt_ids),
+                      "generated_token_count": len(gen["tokens"]),
+                      "generated_text": gen["text"],
+                      "teacher_tps": gen["tps"],
+                      "topk_ids": snap["topk_ids"],
+                      "topk_logprobs": snap["topk_logprobs"],
+                  })
+                  teacher_tps.append(gen["tps"])
+                  gen_counts.append(len(gen["tokens"]))
+
+                  print(f"[GEN SUMMARY] generated_tokens={len(gen['tokens'])}")
+                  print(f"[GEN SUMMARY] elapsed={gen['elapsed']:.4f}")
+                  print(f"[GEN SUMMARY] tps={gen['tps']:.4f}")
+
+              artifact_s = now() - artifact_t0
+
+              with open(os.path.join(OUT_DIR, "teacher_artifacts.json"), "w", encoding="utf-8") as f:
+                  json.dump(artifacts, f, indent=2)
+
+              teacher_summary = {
+                  "prompt_count": len(artifacts),
+                  "max_new_tokens": MAX_NEW_TOKENS,
+                  "teacher_load_seconds": round(teacher_load_s, 4),
+                  "artifact_seconds": round(artifact_s, 4),
+                  "mean_teacher_tps": round(statistics.mean(teacher_tps), 4) if teacher_tps else None,
+                  "min_teacher_tps": round(min(teacher_tps), 4) if teacher_tps else None,
+                  "max_teacher_tps": round(max(teacher_tps), 4) if teacher_tps else None,
+                  "mean_generated_tokens": round(statistics.mean(gen_counts), 4) if gen_counts else None,
+                  "min_generated_tokens": min(gen_counts) if gen_counts else None,
+                  "max_generated_tokens": max(gen_counts) if gen_counts else None,
+              }
+
+              with open(os.path.join(OUT_DIR, "teacher_summary.json"), "w", encoding="utf-8") as f:
+                  json.dump(teacher_summary, f, indent=2)
+
+              print(json.dumps(teacher_summary, indent=2))
+
+              section("[3] LOAD STUDENT")
+              t0 = now()
+              student_model, student_tok = load(STUDENT_MODEL)
+              student_model.train()
+              student_load_s = now() - t0
+              print(f"[RESULT] student_load_seconds={student_load_s:.4f}")
+
+              section("[4] FAST REPLAY PROBES")
+              replay_results = []
+              for win in [128, 256]:
+                  lane_t0 = now()
+                  losses = []
+                  token_counts = []
+                  for item in artifacts:
+                      text = item["prompt"] + "\n\n" + item["generated_text"]
+                      ids = student_tok.encode(text)[:win]
+                      if len(ids) < 2:
+                          continue
+                      lv = float(ce_loss(student_model, ids).item())
+                      losses.append(lv)
+                      token_counts.append(len(ids))
+                      print(
+                          f"[REPLAY TRACE] window={win} prompt_index={item['prompt_index']} "
+                          f"tokens={len(ids)} loss={lv:.6f}"
+                      )
+
+                  replay_results.append({
+                      "window": win,
+                      "sample_count": len(losses),
+                      "seconds": round(now() - lane_t0, 4),
+                      "mean_loss": round(statistics.mean(losses), 6) if losses else None,
+                      "min_loss": round(min(losses), 6) if losses else None,
+                      "max_loss": round(max(losses), 6) if losses else None,
+                      "mean_tokens": round(statistics.mean(token_counts), 4) if token_counts else None,
+                  })
+
+              with open(os.path.join(OUT_DIR, "replay_results.json"), "w", encoding="utf-8") as f:
+                  json.dump(replay_results, f, indent=2)
+
+              print(json.dumps(replay_results, indent=2))
+
+              section("[5] SINGLE CEILING GRAD PROBE")
+              seed = artifacts[0]
+              seed_text = seed["prompt"] + "\n\n" + seed["generated_text"]
+              grad_ids = student_tok.encode(seed_text)[:192]
+              params = student_model.parameters()
+
+              def loss_fn(p):
+                  student_model.update(p)
+                  return ce_loss(student_model, grad_ids)
+
+              grad_times = []
+              for rep in range(2):
+                  t0 = now()
+                  grads = mx.grad(loss_fn)(params)
+                  mx.eval(grads)
+                  elapsed = now() - t0
+                  grad_times.append(elapsed)
+                  print(f"[GRAD TRACE] rep={rep+1}/2 tokens={len(grad_ids)} seconds={elapsed:.6f}")
+
+              grad_summary = {
+                  "grad_window": 192,
+                  "sample_token_count": len(grad_ids),
+                  "seconds_each": [round(x, 6) for x in grad_times],
+                  "mean_seconds": round(sum(grad_times) / len(grad_times), 6),
+                  "min_seconds": round(min(grad_times), 6),
+                  "max_seconds": round(max(grad_times), 6),
+              }
+
+              with open(os.path.join(OUT_DIR, "grad_summary.json"), "w", encoding="utf-8") as f:
+                  json.dump(grad_summary, f, indent=2)
+
+              print(json.dumps(grad_summary, indent=2))
+
+              total_summary = {
+                  "teacher_summary": teacher_summary,
+                  "student_load_seconds": round(student_load_s, 4),
+                  "replay_results": replay_results,
+                  "grad_summary": grad_summary,
+              }
+
+              with open(os.path.join(OUT_DIR, "summary.json"), "w", encoding="utf-8") as f:
+                  json.dump(total_summary, f, indent=2)
+
+              section("[6] FINAL SUMMARY")
+              print(json.dumps(total_summary, indent=2))
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Run 10-minute push
+        shell: bash
+        run: |
+          set -euxo pipefail
+          "${VENV_DIR}/bin/python" scripts/push_10m.py
+
+      - name: Upload outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: distillation-10m-push-outputs
+          path: |
+            ${{ github.workspace }}/limit_outputs
+            ${{ github.workspace }}/scripts/push_10m.py
